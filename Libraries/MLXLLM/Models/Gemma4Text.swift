@@ -36,6 +36,13 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
     var layerTypes: [String] = []
     var tieWordEmbeddings: Bool = true
 
+    // MoE block (26B-A4B variant): every decoder layer adds a sparse
+    // expert FFN whose output is summed with the dense MLP path.
+    var enableMoeBlock: Bool = false
+    var numExperts: Int = 0
+    var topKExperts: Int = 0
+    var moeIntermediateSize: Int = 0
+
     // RoPE parameters (nested dict with full_attention/sliding_attention sub-configs)
     var ropeParameters: [String: [String: StringOrNumber]]?
 
@@ -69,6 +76,10 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
         case layerTypes = "layer_types"
         case tieWordEmbeddings = "tie_word_embeddings"
         case ropeParameters = "rope_parameters"
+        case enableMoeBlock = "enable_moe_block"
+        case numExperts = "num_experts"
+        case topKExperts = "top_k_experts"
+        case moeIntermediateSize = "moe_intermediate_size"
     }
 
     public init(from decoder: Decoder) throws {
@@ -130,6 +141,14 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
         self.ropeParameters =
             try container.decodeIfPresent(
                 [String: [String: StringOrNumber]].self, forKey: .ropeParameters)
+        self.enableMoeBlock =
+            try container.decodeIfPresent(Bool.self, forKey: .enableMoeBlock) ?? false
+        self.numExperts =
+            try container.decodeIfPresent(Int.self, forKey: .numExperts) ?? 0
+        self.topKExperts =
+            try container.decodeIfPresent(Int.self, forKey: .topKExperts) ?? 0
+        self.moeIntermediateSize =
+            try container.decodeIfPresent(Int.self, forKey: .moeIntermediateSize) ?? 0
 
         // Extract RoPE parameters from nested config
         if let ropeParams = ropeParameters {
@@ -304,14 +323,32 @@ private class Gemma4Attention: Module {
             k = k.transposed(0, 2, 1, 3)
             k = gemma4ApplyRotaryPosition(rope, to: k, offset: activePositionOffset)
 
+            // Values arrive in two shapes depending on which projection path
+            // produced them:
+            //
+            //   • With `v_proj`: vProj(x).reshaped(B, L, nKvHeads, D) — still
+            //     in (B, L, H, D) order, needs the (0,2,1,3) transpose below.
+            //   • K-eq-V (vProj == nil): we reuse `k`, which was already
+            //     transposed to (B, nKvHeads, L, D) above and had RoPE
+            //     applied. Re-transposing here would flip it back to
+            //     (B, L, H, D), misaligning with queries/keys and breaking
+            //     scaledDotProductAttention with a [broadcast_shapes] error
+            //     of the form `(1, L, nKvHeads, D)` vs `(1, nKvHeads, L, D)`.
+            //     Surfaced on `mlx-community/gemma-4-31b-it-4bit` and any
+            //     K-eq-V full-attention layer in the 26B-A4B variant.
             var v: MLXArray
+            let valueNeedsTranspose: Bool
             if let vProj {
                 v = vProj(x).reshaped(B, L, nKvHeads, effectiveHeadDim)
+                valueNeedsTranspose = true
             } else {
                 v = k
+                valueNeedsTranspose = false
             }
             v = vNorm(v)
-            v = v.transposed(0, 2, 1, 3)
+            if valueNeedsTranspose {
+                v = v.transposed(0, 2, 1, 3)
+            }
 
             if let cache {
                 let (updatedK, updatedV) = cache.update(keys: k, values: v)
@@ -374,6 +411,77 @@ private class Gemma4MLP: Module {
     }
 }
 
+// MARK: - Mixture-of-Experts (26B-A4B)
+
+/// Top-K router for the Gemma 4 sparse MoE branch.
+///
+/// Layout matches the Python `Router` in mlx-vlm / mlx-lm:
+///   - `proj`: Linear(hidden_size → num_experts), no bias
+///   - `scale`: (hidden_size,) — RMS-normalization weight applied to `x` before projection
+///   - `per_expert_scale`: (num_experts,) — multiplier applied to the post-softmax weights
+private class Gemma4Router: Module {
+    let topK: Int
+    @ModuleInfo(key: "proj") var proj: Linear
+    @ModuleInfo(key: "scale") var scale: MLXArray
+    @ModuleInfo(key: "per_expert_scale") var perExpertScale: MLXArray
+    let eps: Float
+    /// `hidden_size ** -0.5`. The Python reference multiplies the `scale`
+    /// weight by this before feeding it as the RMSNorm weight argument so the
+    /// "scale" projection sits at a fixed magnitude relative to the hidden
+    /// dimension — without it the router proj sees inputs ~`sqrt(d)` larger
+    /// than the trained distribution and degrades expert selection.
+    let rootSize: Float
+
+    init(_ config: Gemma4TextConfiguration) {
+        self.topK = config.topKExperts
+        self.eps = config.rmsNormEps
+        self.rootSize = 1.0 / sqrt(Float(config.hiddenSize))
+        self._proj.wrappedValue = Linear(config.hiddenSize, config.numExperts, bias: false)
+        self._scale.wrappedValue = MLXArray.ones([config.hiddenSize])
+        self._perExpertScale.wrappedValue = MLXArray.ones([config.numExperts])
+        super.init()
+    }
+
+    /// Returns `(indices, weights)` for `top_k_experts` chosen per token.
+    /// `indices` shape: `(..., topK)`. `weights` shape: `(..., topK)`.
+    func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        let normed = MLXFast.rmsNorm(x, weight: scale * rootSize, eps: eps)
+        let scores = proj(normed)
+        let k = topK
+        let inds = MLX.argPartition(-scores, kth: k - 1, axis: -1)[.ellipsis, ..<k]
+        let topScores = MLX.takeAlong(scores, inds, axis: -1)
+        var weights = MLX.softmax(topScores, axis: -1, precise: true)
+        weights = weights * MLX.take(perExpertScale, inds, axis: -1)
+        return (inds, weights)
+    }
+}
+
+/// Sparse experts FFN: a `SwitchGLU` with GeGLU (`gelu_pytorch_tanh`)
+/// activation. Each token routes to `top_k_experts` of `num_experts` experts;
+/// the per-expert outputs are weighted by the router scores and summed.
+private class Gemma4Experts: Module {
+    @ModuleInfo(key: "switch_glu") var switchGLU: SwitchGLU
+
+    init(_ config: Gemma4TextConfiguration) {
+        self._switchGLU.wrappedValue = SwitchGLU(
+            inputDims: config.hiddenSize,
+            hiddenDims: config.moeIntermediateSize,
+            numExperts: config.numExperts,
+            activation: geluApproximate
+        )
+        super.init()
+    }
+
+    func callAsFunction(
+        _ x: MLXArray,
+        indices: MLXArray,
+        weights: MLXArray
+    ) -> MLXArray {
+        let y = switchGLU(x, indices) // (..., topK, hidden)
+        return (y * weights[.ellipsis, .newAxis]).sum(axis: -2)
+    }
+}
+
 // MARK: - Decoder Layer
 
 private class Gemma4DecoderLayer: Module {
@@ -381,6 +489,7 @@ private class Gemma4DecoderLayer: Module {
     let layerIdx: Int
     let layerType: String
     let hiddenSizePerLayerInput: Int
+    let useMoe: Bool
 
     @ModuleInfo(key: "self_attn") var selfAttn: Gemma4Attention
     @ModuleInfo var mlp: Gemma4MLP
@@ -388,6 +497,14 @@ private class Gemma4DecoderLayer: Module {
     @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayernorm: RMSNorm
     @ModuleInfo(key: "pre_feedforward_layernorm") var preFeedforwardLayernorm: RMSNorm
     @ModuleInfo(key: "post_feedforward_layernorm") var postFeedforwardLayernorm: RMSNorm
+
+    // MoE branch (26B-A4B). Present only when `config.enableMoeBlock == true`.
+    // The dense `mlp` path runs alongside, and the two outputs are summed.
+    @ModuleInfo(key: "router") var router: Gemma4Router?
+    @ModuleInfo(key: "experts") var experts: Gemma4Experts?
+    @ModuleInfo(key: "post_feedforward_layernorm_1") var postFeedforwardLayernorm1: RMSNorm?
+    @ModuleInfo(key: "pre_feedforward_layernorm_2") var preFeedforwardLayernorm2: RMSNorm?
+    @ModuleInfo(key: "post_feedforward_layernorm_2") var postFeedforwardLayernorm2: RMSNorm?
 
     // Per-layer input (PLE) gating
     @ModuleInfo(key: "per_layer_input_gate") var perLayerInputGate: Linear?
@@ -402,6 +519,7 @@ private class Gemma4DecoderLayer: Module {
         self.layerIdx = layerIdx
         self.layerType = config.layerTypes[layerIdx]
         self.hiddenSizePerLayerInput = config.hiddenSizePerLayerInput
+        self.useMoe = config.enableMoeBlock && config.numExperts > 0
 
         self._selfAttn.wrappedValue = Gemma4Attention(config, layerIdx: layerIdx)
         self._mlp.wrappedValue = Gemma4MLP(config, layerIdx: layerIdx)
@@ -414,6 +532,17 @@ private class Gemma4DecoderLayer: Module {
             dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._postFeedforwardLayernorm.wrappedValue = RMSNorm(
             dimensions: config.hiddenSize, eps: config.rmsNormEps)
+
+        if useMoe {
+            self._router.wrappedValue = Gemma4Router(config)
+            self._experts.wrappedValue = Gemma4Experts(config)
+            self._postFeedforwardLayernorm1.wrappedValue = RMSNorm(
+                dimensions: config.hiddenSize, eps: config.rmsNormEps)
+            self._preFeedforwardLayernorm2.wrappedValue = RMSNorm(
+                dimensions: config.hiddenSize, eps: config.rmsNormEps)
+            self._postFeedforwardLayernorm2.wrappedValue = RMSNorm(
+                dimensions: config.hiddenSize, eps: config.rmsNormEps)
+        }
 
         if hiddenSizePerLayerInput > 0 {
             self._perLayerInputGate.wrappedValue = Linear(
@@ -446,10 +575,36 @@ private class Gemma4DecoderLayer: Module {
         var out = residual + postAttn
 
         let residual2 = out
-        out = preFeedforwardLayernorm(out)
-        out = mlp(out)
-        out = postFeedforwardLayernorm(out)
-        out = residual2 + out
+        let ffnInput = out
+        var ffnOut: MLXArray
+        if useMoe,
+            let router,
+            let experts,
+            let postFeedforwardLayernorm1,
+            let preFeedforwardLayernorm2,
+            let postFeedforwardLayernorm2
+        {
+            // Dense branch: pre-FF norm → MLP → post-FF norm (variant "_1").
+            var h1 = preFeedforwardLayernorm(ffnInput)
+            h1 = mlp(h1)
+            h1 = postFeedforwardLayernorm1(h1)
+
+            // Sparse branch: route, gather top-K experts, post-FF norm (variant "_2").
+            let (indices, weights) = router(ffnInput)
+            var h2 = preFeedforwardLayernorm2(ffnInput)
+            h2 = experts(h2, indices: indices, weights: weights)
+            h2 = postFeedforwardLayernorm2(h2)
+
+            ffnOut = h1 + h2
+        } else {
+            ffnOut = preFeedforwardLayernorm(ffnInput)
+            ffnOut = mlp(ffnOut)
+        }
+        // Outer `post_feedforward_layernorm` then residual — applied in both
+        // the dense-only and MoE paths (the dense path's combined h1+h2 is
+        // still normalized through this layer in the reference).
+        ffnOut = postFeedforwardLayernorm(ffnOut)
+        out = residual2 + ffnOut
 
         // PLE gating
         if let gate = perLayerInputGate,
@@ -675,6 +830,34 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
             {
                 continue
             }
+
+            // MoE weight-key remap (26B-A4B):
+            //
+            // The HuggingFace checkpoint ships fused `experts.gate_up_proj`
+            // and a flat `experts.down_proj` per layer. `SwitchGLU` expects
+            // three separately-named SwitchLinears under `experts.switch_glu`.
+            // The fused gate/up tensor is `(num_experts, 2 * hidden, input)`
+            // — split along axis 1 into gate_proj (first half) and up_proj
+            // (second half).
+            if let range = k.range(of: ".experts.gate_up_proj") {
+                let prefix = String(k[..<range.lowerBound])
+                let suffix = String(k[range.upperBound...])
+                let half = v.dim(1) / 2
+                let gate = v[0..., 0..<half, 0...]
+                let up = v[0..., half..<v.dim(1), 0...]
+                sanitized["\(prefix).experts.switch_glu.gate_proj\(suffix)"] = gate
+                sanitized["\(prefix).experts.switch_glu.up_proj\(suffix)"] = up
+                continue
+            }
+            if k.contains(".experts.down_proj") {
+                let remapped = k.replacingOccurrences(
+                    of: ".experts.down_proj",
+                    with: ".experts.switch_glu.down_proj"
+                )
+                sanitized[remapped] = v
+                continue
+            }
+
             sanitized[k] = v
         }
         return sanitized
